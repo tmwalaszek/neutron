@@ -224,6 +224,17 @@ ovn_opts = [
                        'flooding for traffic towards unknown IPs when port '
                        'security is disabled. It requires OVN 22.09 or '
                        'newer.')),
+    cfg.BoolOpt('maintenance_fix_sg_rule_acls',
+                default=False,
+                help=_('If enabled, the OVN maintenance task repairs '
+                       'security group rules whose revision number is out '
+                       'of sync by deleting and re-creating the ACLs of the '
+                       'whole security group in a single OVN NB '
+                       'transaction. This is needed to recover from failed '
+                       'security group rule updates. If disabled, the '
+                       'maintenance task only creates missing ACLs and logs '
+                       'an error for rules with an out-of-sync revision '
+                       'number. Defaults to "False".')),
 ]
 
 
@@ -341,3 +352,7 @@ def is_ovn_dhcp_disabled_for_baremetal():
 
 def is_learn_fdb_enabled():
     return cfg.CONF.ovn.localnet_learn_fdb
+
+
+def is_maintenance_fix_sg_rule_acls_enabled():
+    return cfg.CONF.ovn.maintenance_fix_sg_rule_acls
