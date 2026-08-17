@@ -340,6 +340,160 @@ class TestDBInconsistenciesPeriodics(testlib_api.SqlTestCaseLight,
     def test_fix_address_group_update(self):
         self._test_fix_create_update_address_group(ovn_rev=5, neutron_rev=7)
 
+    @mock.patch.object(maintenance.DBInconsistenciesPeriodics,
+                       '_fix_security_group_rule')
+    def test__fix_create_update_security_group_rule_dispatch(
+            self, mock_fix_sgr):
+        # Security group rules must never go through the generic
+        # ovn_get/ovn_create/ovn_update dispatch below -- get_acl_by_id
+        # cannot tell an existing ACL from a stale one for this resource
+        # type (see _fix_security_group_rule docstring).
+        cfg.CONF.set_override('maintenance_fix_sg_rule_acls', True, 'ovn')
+        rule = {'id': 'sgr_id', 'security_group_id': 'sg_id'}
+        row = mock.Mock(resource_type=constants.TYPE_SECURITY_GROUP_RULES,
+                        resource_uuid='sgr_id')
+        self.fake_ovn_client._plugin.get_security_group_rule.\
+            return_value = rule
+        self.periodic._fix_create_update(self.ctx, row)
+        mock_fix_sgr.assert_called_once_with(self.ctx, rule)
+        self.fake_ovn_client._nb_idl.get_acl_by_id.assert_not_called()
+
+    @mock.patch.object(maintenance, 'LOG')
+    @mock.patch.object(maintenance.DBInconsistenciesPeriodics,
+                       '_fix_security_group_rule')
+    def test__fix_create_update_security_group_rule_fix_disabled(
+            self, mock_fix_sgr, mock_log):
+        # With maintenance_fix_sg_rule_acls disabled (the default) the
+        # legacy behaviour is kept: an existing ACL is only reported.
+        rule = {'id': 'sgr_id', 'security_group_id': 'sg_id'}
+        row = mock.Mock(resource_type=constants.TYPE_SECURITY_GROUP_RULES,
+                        resource_uuid='sgr_id')
+        self.fake_ovn_client._plugin.get_security_group_rule.\
+            return_value = rule
+        self.fake_ovn_client._nb_idl.get_acl_by_id.return_value = \
+            mock.Mock()
+        self.periodic._fix_create_update(self.ctx, row)
+        mock_fix_sgr.assert_not_called()
+        self.fake_ovn_client._nb_idl.get_acl_by_id.assert_called_once_with(
+            'sgr_id')
+        self.fake_ovn_client.create_security_group_rule.assert_not_called()
+        mock_log.error.assert_called_once_with(
+            "SG rule %s found with a revision number while this resource "
+            "doesn't support updates", 'sgr_id')
+
+    @mock.patch.object(maintenance.DBInconsistenciesPeriodics,
+                       '_fix_security_group_rule')
+    def test__fix_create_update_security_group_rule_fix_disabled_create(
+            self, mock_fix_sgr):
+        rule = {'id': 'sgr_id', 'security_group_id': 'sg_id'}
+        row = mock.Mock(resource_type=constants.TYPE_SECURITY_GROUP_RULES,
+                        resource_uuid='sgr_id')
+        self.fake_ovn_client._plugin.get_security_group_rule.\
+            return_value = rule
+        self.fake_ovn_client._nb_idl.get_acl_by_id.return_value = None
+        self.periodic._fix_create_update(self.ctx, row)
+        mock_fix_sgr.assert_not_called()
+        self.fake_ovn_client.create_security_group_rule.\
+            assert_called_once_with(self.ctx, rule)
+
+    @mock.patch.object(maintenance, 'LOG')
+    def _test__fix_create_update_security_group_rule_fix_disabled_log(
+            self, mock_log, ovn_rev):
+        rule = {'id': 'sgr_id', 'security_group_id': 'sg_id',
+                'revision_number': 5}
+        row = mock.Mock(resource_type=constants.TYPE_SECURITY_GROUP_RULES,
+                        resource_uuid='sgr_id', revision_number=ovn_rev)
+        self.fake_ovn_client._plugin.get_security_group_rule.\
+            return_value = rule
+        self.fake_ovn_client._nb_idl.get_acl_by_id.return_value = None
+        self.periodic._fix_create_update(self.ctx, row)
+        self.fake_ovn_client.create_security_group_rule.\
+            assert_called_once_with(self.ctx, rule)
+        return mock_log
+
+    def test__fix_create_update_security_group_rule_fix_disabled_warns(
+            self):
+        # A rule that already reached OVN (revision != -1) and is out of
+        # sync means an update was lost: report it.
+        mock_log = (
+            self._test__fix_create_update_security_group_rule_fix_disabled_log(
+                ovn_rev=3))
+        mock_log.warning.assert_called_once()
+        self.assertEqual(
+            {'rule_id': 'sgr_id', 'sg_id': 'sg_id', 'n_rev': 5,
+             'ovn_rev': 3},
+            mock_log.warning.call_args[0][1])
+
+    def test__fix_create_update_security_group_rule_fix_disabled_no_warn(
+            self):
+        # A rule that never reached OVN (revision -1) is fully fixed by the
+        # create path, nothing to report.
+        mock_log = (
+            self._test__fix_create_update_security_group_rule_fix_disabled_log(
+                ovn_rev=constants.INITIAL_REV_NUM))
+        mock_log.warning.assert_not_called()
+
+    def test__fix_security_group_rule(self):
+        sg = self._make_security_group(
+            self.fmt, 'sg1', 'sg1')['security_group']
+        rule_req = self._build_security_group_rule(
+            sg['id'], 'ingress', n_const.PROTO_NAME_TCP, '22', '22')
+        rule = self.deserialize(
+            self.fmt, self._create_security_group_rule(
+                self.fmt, rule_req))['security_group_rule']
+        rule['revision_number'] = 1
+
+        with db_api.CONTEXT_WRITER.using(self.ctx):
+            ovn_revision_numbers_db.create_initial_revision(
+                self.ctx, rule['id'], constants.TYPE_SECURITY_GROUP_RULES)
+
+        fake_txn = mock.MagicMock()
+        self.fake_ovn_client._nb_idl.transaction.return_value.__enter__.\
+            return_value = fake_txn
+        fake_del_cmd = self.fake_ovn_client._nb_idl.delete_acl_by_sg_id.\
+            return_value
+        fake_sg = self.fake_ovn_client._plugin.get_security_group.return_value
+
+        with mock.patch.object(maintenance.ovn_acl,
+                               'add_acls_for_sg_port_group') as mock_add_acls:
+            self.periodic._fix_security_group_rule(self.ctx, rule)
+
+        self.fake_ovn_client._nb_idl.delete_acl_by_sg_id.\
+            assert_called_once_with(sg['id'], rule['id'], if_exists=True)
+        fake_txn.add.assert_called_once_with(fake_del_cmd)
+        self.fake_ovn_client._plugin.get_security_group.\
+            assert_called_once_with(self.ctx, sg['id'])
+        mock_add_acls.assert_called_once_with(
+            self.fake_ovn_client._nb_idl, fake_sg, fake_txn,
+            self.fake_ovn_client.is_allow_stateless_supported.return_value)
+
+        row = ovn_revision_numbers_db.get_revision_row(self.ctx, rule['id'])
+        self.assertEqual(rule['revision_number'], row.revision_number)
+
+    def test__fix_security_group_rule_sg_disabled(self):
+        sg = self._make_security_group(
+            self.fmt, 'sg1', 'sg1')['security_group']
+        rule_req = self._build_security_group_rule(
+            sg['id'], 'ingress', n_const.PROTO_NAME_TCP, '22', '22')
+        rule = self.deserialize(
+            self.fmt, self._create_security_group_rule(
+                self.fmt, rule_req))['security_group_rule']
+        rule['revision_number'] = 1
+
+        with db_api.CONTEXT_WRITER.using(self.ctx):
+            ovn_revision_numbers_db.create_initial_revision(
+                self.ctx, rule['id'], constants.TYPE_SECURITY_GROUP_RULES)
+
+        cfg.CONF.set_override('enable_security_group', False, 'SECURITYGROUP')
+        with mock.patch.object(maintenance.ovn_acl,
+                               'add_acls_for_sg_port_group') as mock_add_acls:
+            self.periodic._fix_security_group_rule(self.ctx, rule)
+
+        self.fake_ovn_client._nb_idl.delete_acl_by_sg_id.assert_not_called()
+        mock_add_acls.assert_not_called()
+        row = ovn_revision_numbers_db.get_revision_row(self.ctx, rule['id'])
+        self.assertEqual(rule['revision_number'], row.revision_number)
+
     @mock.patch.object(maintenance, 'LOG')
     def test__fix_create_update_no_sttd_attr(self, mock_log):
         row_net = ovn_models.OVNRevisionNumbers(
