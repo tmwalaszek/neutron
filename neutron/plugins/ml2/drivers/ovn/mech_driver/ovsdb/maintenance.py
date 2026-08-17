@@ -33,6 +33,7 @@ from oslo_serialization import jsonutils
 from oslo_utils import timeutils
 from ovsdbapp.backend.ovs_idl import event as row_event
 
+from neutron.common.ovn import acl as ovn_acl
 from neutron.common.ovn import constants as ovn_const
 from neutron.common.ovn import utils
 from neutron.conf.plugins.ml2.drivers.ovn import ovn_conf
@@ -248,6 +249,31 @@ class DBInconsistenciesPeriodics(SchemaAwarePeriodicsBase):
                 LOG.exception(
                     'Unknown error while executing "%s"', func.__name__)
 
+    def _fix_security_group_rule(self, context, n_obj):
+        # ACL UUID isn't tied to the rule id, so we can't tell if it's
+        # stale. Drop and re-add in one txn instead.
+        # Re-add the whole SG: sibling rules whose remote_ip_prefix
+        # normalizes to the same CIDR share the deleted register and are
+        # never revisited here, their revision number being already in sync.
+        try:
+            if ovn_acl.is_sg_enabled():
+                sg = self._ovn_client._plugin.get_security_group(
+                    context, n_obj['security_group_id'])
+                with self._nb_idl.transaction(check_error=True) as txn:
+                    txn.add(self._nb_idl.delete_acl_by_sg_id(
+                        n_obj['security_group_id'], n_obj['id'],
+                        if_exists=True))
+                    ovn_acl.add_acls_for_sg_port_group(
+                        self._nb_idl, sg, txn,
+                        self._ovn_client.is_allow_stateless_supported())
+            # Bump revision only after commit succeeds, same reason as
+            # AFTER_UPDATE in mech_driver.py.
+            revision_numbers_db.bump_revision(
+                context, n_obj, ovn_const.TYPE_SECURITY_GROUP_RULES)
+        except revision_numbers_db.StandardAttributeIDNotFound:
+            LOG.error('Standard attribute ID not found for object ID %s',
+                      n_obj['id'])
+
     def _fix_create_update(self, context, row):
         res_map = self._resources_func_map[row.resource_type]
         try:
@@ -259,6 +285,27 @@ class DBInconsistenciesPeriodics(SchemaAwarePeriodicsBase):
                         'database anymore', {'res_uuid': row.resource_uuid,
                                              'res_type': row.resource_type})
             return
+
+        if row.resource_type == ovn_const.TYPE_SECURITY_GROUP_RULES:
+            if ovn_conf.is_maintenance_fix_sg_rule_acls_enabled():
+                self._fix_security_group_rule(context, n_obj)
+                return
+            if row.revision_number != ovn_const.INITIAL_REV_NUM:
+                # The rule already reached OVN once, so this is an update
+                # that never did. get_acl_by_id() can't find SG rule ACLs
+                # (their row UUID is not the rule id), so the generic path
+                # below only re-adds the current ACL and bumps the revision;
+                # the stale ACL stays.
+                LOG.warning('Maintenance task: security group rule '
+                            '%(rule_id)s (security group %(sg_id)s) is out '
+                            'of sync with OVN (Neutron revision %(n_rev)s, '
+                            'OVN revision %(ovn_rev)s). Its stale ACLs will '
+                            'not be removed; enable [ovn] '
+                            'maintenance_fix_sg_rule_acls to repair them.',
+                            {'rule_id': n_obj['id'],
+                             'sg_id': n_obj['security_group_id'],
+                             'n_rev': n_obj.get('revision_number'),
+                             'ovn_rev': row.revision_number})
 
         ovn_obj = res_map['ovn_get'](row.resource_uuid)
         try:
