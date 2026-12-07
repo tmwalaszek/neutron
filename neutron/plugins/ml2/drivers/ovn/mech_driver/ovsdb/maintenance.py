@@ -321,6 +321,15 @@ class DBInconsistenciesPeriodics(SchemaAwarePeriodicsBase):
                                              'res_type': row.resource_type})
             return
 
+        # If the Port_Group is missing, creating the ACL would wait for in
+        # `check_for_now_by_value_and_retry` and fail in every maintenance task
+        # run. We will try to create a Port_Group if it is missing.
+        if (row.resource_type == ovn_const.TYPE_SECURITY_GROUP_RULES and
+                not self._nb_idl.get_port_group(n_obj['security_group_id'])):
+            self._recreate_security_group_port_group(
+                context, n_obj['security_group_id'])
+            return
+
         ovn_obj = res_map['ovn_get'](row.resource_uuid)
         try:
             if not ovn_obj:
@@ -376,6 +385,27 @@ class DBInconsistenciesPeriodics(SchemaAwarePeriodicsBase):
         except revision_numbers_db.StandardAttributeIDNotFound:
             LOG.error('Standard attribute ID not found for object ID %s',
                       n_obj['id'])
+
+    def _recreate_security_group_port_group(self, context, sg_id):
+        try:
+            sg = self._ovn_client._plugin.get_security_group(context, sg_id)
+        except n_exc.NotFound:
+            LOG.warning('Skip recreating the Port_Group of security group '
+                        '%s. Security group does not exist in Neutron '
+                        'database anymore', sg_id)
+            return
+
+        port_ids = [
+            lsp.name for lsp in self._nb_idl.lsp_list().execute(
+                check_error=True)
+            if sg_id in utils.get_ovn_port_security_groups(lsp)]
+        LOG.warning('Port_Group of security group %(sg_id)s does not exist '
+                    'in the OVN Northbound database. Recreating it with the '
+                    'ACLs of %(rules)d rules and %(ports)d ports',
+                    {'sg_id': sg_id,
+                     'rules': len(sg['security_group_rules']),
+                     'ports': len(port_ids)})
+        self._ovn_client.create_security_group(context, sg, port_ids=port_ids)
 
     def _fix_delete(self, context, row):
         res_map = self._resources_func_map[row.resource_type]
