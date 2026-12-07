@@ -389,6 +389,33 @@ class TestOVNClient(TestOVNClientBase):
                 ctx, 'fake-id')
         self.assertEqual([constants.OVN_DEFAULT_SNAT_CIDR], cidrs)
 
+    @mock.patch.object(ovn_client.db_rev, 'bump_revision')
+    def _test_create_security_group(self, mock_bump, port_ids=None):
+        sg = {'id': 'sg-id', 'revision_number': 1,
+              'security_group_rules': []}
+        self.ovn_client.create_security_group(
+            mock.sentinel.ctx, sg, port_ids=port_ids)
+
+        pg_name = 'pg_sg_id'
+        self.nb_idl.pg_add.assert_called_once_with(
+            name=pg_name, acls=[],
+            external_ids={constants.OVN_SG_EXT_ID_KEY: 'sg-id'})
+        if port_ids:
+            self.nb_idl.pg_add_ports.assert_has_calls(
+                [mock.call(pg_name, port_id) for port_id in port_ids])
+            self.assertEqual(len(port_ids),
+                             self.nb_idl.pg_add_ports.call_count)
+        else:
+            self.nb_idl.pg_add_ports.assert_not_called()
+        mock_bump.assert_called_once_with(
+            mock.sentinel.ctx, sg, constants.TYPE_SECURITY_GROUPS)
+
+    def test_create_security_group(self):
+        self._test_create_security_group()
+
+    def test_create_security_group_with_port_ids(self):
+        self._test_create_security_group(port_ids=['port-1', 'port-2'])
+
 
 class TestOVNClientFairMeter(TestOVNClientBase,
                              test_log_driver.TestOVNDriverBase):

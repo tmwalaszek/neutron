@@ -2544,7 +2544,14 @@ class OVNClient(object):
         db_rev.delete_revision(
             context, subnet_id, ovn_const.TYPE_SUBNETS)
 
-    def create_security_group(self, context, security_group):
+    def create_security_group(self, context, security_group, port_ids=None):
+        """Create the Port_Group of a security group, with its rules ACLs.
+
+        :param port_ids: optional list of Logical_Switch_Port names to add to
+            the Port_Group in the same transaction. A new security group has
+            no ports; this is used to recreate the Port_Group of an existing
+            security group that is missing in the OVN NB database.
+        """
         with self._nb_idl.transaction(check_error=True) as txn:
             ext_ids = {ovn_const.OVN_SG_EXT_ID_KEY: security_group['id']}
             name = utils.ovn_port_group_name(security_group['id'])
@@ -2555,6 +2562,8 @@ class OVNClient(object):
             ovn_acl.add_acls_for_sg_port_group(
                 self._nb_idl, security_group, txn,
                 self.is_allow_stateless_supported())
+            for port_id in port_ids or []:
+                txn.add(self._nb_idl.pg_add_ports(name, port_id))
         db_rev.bump_revision(
             context, security_group, ovn_const.TYPE_SECURITY_GROUPS)
         for sg_rule in security_group['security_group_rules']:

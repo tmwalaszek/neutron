@@ -294,6 +294,71 @@ class TestDBInconsistenciesPeriodics(testlib_api.SqlTestCaseLight,
     def test_fix_security_group_create_version_mismatch(self):
         self._test_fix_security_group_create(revision_number=2)
 
+    def _setup_sg_rule_inconsistency(self, port_group_exists):
+        sg_id = uuidutils.generate_uuid()
+        rule = {'id': uuidutils.generate_uuid(),
+                'security_group_id': sg_id,
+                'revision_number': 1}
+        sg = {'id': sg_id, 'security_group_rules': [rule]}
+        row = mock.Mock(resource_type=constants.TYPE_SECURITY_GROUP_RULES,
+                        resource_uuid=rule['id'])
+        plugin = self.fake_ovn_client._plugin
+        plugin.get_security_group_rule.return_value = rule
+        plugin.get_security_group.return_value = sg
+        nb_idl = self.fake_ovn_client._nb_idl
+        nb_idl.get_port_group.return_value = (
+            mock.sentinel.port_group if port_group_exists else None)
+        nb_idl.get_acl_by_id.return_value = None
+        return row, rule, sg
+
+    @staticmethod
+    def _fake_lsp(sg_ids, device_owner='compute:nova'):
+        return fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'external_ids': {
+                constants.OVN_SG_IDS_EXT_ID_KEY: ' '.join(sg_ids),
+                constants.OVN_DEVICE_OWNER_EXT_ID_KEY: device_owner}})
+
+    def test_fix_security_group_rule_port_group_exists(self):
+        row, rule, sg = self._setup_sg_rule_inconsistency(
+            port_group_exists=True)
+
+        self.periodic._fix_create_update(self.ctx, row)
+
+        self.fake_ovn_client._nb_idl.get_port_group.assert_called_once_with(
+            sg['id'])
+        self.fake_ovn_client.create_security_group_rule.\
+            assert_called_once_with(self.ctx, rule)
+        self.fake_ovn_client.create_security_group.assert_not_called()
+
+    def test_fix_security_group_rule_port_group_missing(self):
+        row, rule, sg = self._setup_sg_rule_inconsistency(
+            port_group_exists=False)
+        member = self._fake_lsp([uuidutils.generate_uuid(), sg['id']])
+        not_member = self._fake_lsp([uuidutils.generate_uuid()])
+        no_sgs = self._fake_lsp([])
+
+        trusted = self._fake_lsp([sg['id']],
+                                 device_owner=n_const.DEVICE_OWNER_DHCP)
+        self.fake_ovn_client._nb_idl.lsp_list.return_value.execute.\
+            return_value = [member, not_member, no_sgs, trusted]
+
+        self.periodic._fix_create_update(self.ctx, row)
+
+        self.fake_ovn_client.create_security_group.assert_called_once_with(
+            self.ctx, sg, port_ids=[member.name])
+        self.fake_ovn_client.create_security_group_rule.assert_not_called()
+
+    def test_fix_security_group_rule_port_group_missing_sg_deleted(self):
+        row, rule, sg = self._setup_sg_rule_inconsistency(
+            port_group_exists=False)
+        self.fake_ovn_client._plugin.get_security_group.side_effect = (
+            n_exc.NotFound())
+
+        self.periodic._fix_create_update(self.ctx, row)
+
+        self.fake_ovn_client.create_security_group.assert_not_called()
+        self.fake_ovn_client.create_security_group_rule.assert_not_called()
+
     def _test_fix_create_update_address_group(self, ovn_rev, neutron_rev):
         _nb_idl = self.fake_ovn_client._nb_idl
         with db_api.CONTEXT_WRITER.using(self.ctx):
