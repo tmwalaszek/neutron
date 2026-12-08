@@ -325,6 +325,30 @@ class TestOVNMechanismDriver(TestOVNMechanismDriverBase):
             mock.ANY, self.fake_sg['id'], ovn_const.TYPE_SECURITY_GROUPS)
 
     @mock.patch.object(ovn_revision_numbers_db, 'bump_revision')
+    def _test__update_security_group(self, pg_exists, mock_bump):
+        self.nb_ovn.get_port_group.return_value = (
+            mock.Mock() if pg_exists else None)
+        self.mech_driver._update_security_group(
+            resources.SECURITY_GROUP, events.AFTER_UPDATE, {},
+            payload=events.DBEventPayload(
+                self.context, states=(self.fake_sg, self.fake_sg),
+                resource_id=self.fake_sg['id']))
+
+        self.nb_ovn.get_port_group.assert_called_once_with(
+            self.fake_sg['id'])
+        if pg_exists:
+            mock_bump.assert_called_once_with(
+                mock.ANY, self.fake_sg, ovn_const.TYPE_SECURITY_GROUPS)
+        else:
+            mock_bump.assert_not_called()
+
+    def test__update_security_group(self):
+        self._test__update_security_group(True)
+
+    def test__update_security_group_port_group_missing(self):
+        self._test__update_security_group(False)
+
+    @mock.patch.object(ovn_revision_numbers_db, 'bump_revision')
     def test__process_sg_rule_notifications_sgr_create(self, mock_bump):
         with mock.patch.object(
                 self.mech_driver,

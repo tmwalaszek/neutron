@@ -465,8 +465,11 @@ class OVNMechanismDriver(api.MechanismDriver):
                 self._ovn_client.delete_security_group_rule(context, rule)
                 self._ovn_client.create_security_group_rule(context, rule)
 
-        ovn_revision_numbers_db.bump_revision(
-            context, security_group, ovn_const.TYPE_SECURITY_GROUPS)
+        # Don't bump the revision number if the Port Group is missing in
+        # OVN, so the maintenance task can detect and fix the inconsistency.
+        if self.nb_ovn.get_port_group(security_group['id']):
+            ovn_revision_numbers_db.bump_revision(
+                context, security_group, ovn_const.TYPE_SECURITY_GROUPS)
 
     def _create_sg_rule_precommit(self, resource, event, trigger,
                                   payload):
