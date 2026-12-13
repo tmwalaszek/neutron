@@ -229,6 +229,17 @@ ovn_opts = [
                        'connected to the router through any other routers, '
                        'similar to the default ML2/OVS behavior. Defaults to '
                        '"False".')),
+    cfg.BoolOpt('maintenance_fix_sg_rule_acls',
+                default=False,
+                help=_('If enabled, the OVN maintenance task repairs '
+                       'security group rules whose revision number is out '
+                       'of sync by deleting and re-creating the ACLs of the '
+                       'whole security group in a single OVN NB '
+                       'transaction. This is needed to recover from failed '
+                       'security group rule updates. If disabled, the '
+                       'maintenance task only creates missing ACLs and logs '
+                       'an error for rules with an out-of-sync revision '
+                       'number. Defaults to "False".')),
 ]
 
 nb_global_opts = [
@@ -392,3 +403,7 @@ def get_ovn_mac_binding_removal_limit():
 
 def is_ovn_router_indirect_snat_enabled():
     return cfg.CONF.ovn.ovn_router_indirect_snat
+
+
+def is_maintenance_fix_sg_rule_acls_enabled():
+    return cfg.CONF.ovn.maintenance_fix_sg_rule_acls
